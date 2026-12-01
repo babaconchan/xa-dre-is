@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Xadrez Online</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+  body { background: #1e1e1e; color: #eee; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; padding: 16px; }
+  
+  #top-bar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; justify-content: center; }
+  button { background: #333; color: #fff; border: 1px solid #555; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-size: 14px; font-weight: 600; transition: 0.15s; }
+  button:hover { background: #444; }
+  button.primary { background: #2e7d32; border-color: #388e3c; }
+  button.primary:hover { background: #388e3c; }
+  button.troll-btn { background: #252525; border-color: #444; font-size: 12px; padding: 6px 10px; }
+  button.troll-btn.active { background: #d32f2f; border-color: #ff5252; color: #fff; }
+
+  #status { font-size: 15px; font-weight: bold; margin-bottom: 10px; text-align: center; min-height: 22px; color: #ccc; }
+
+  #board {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    width: min(92vw, 480px);
+    height: min(92vw, 480px);
+    border: 3px solid #333;
+    border-radius: 4px;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  .sq {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: min(9vw, 46px);
+    cursor: pointer;
+    position: relative;
+  }
+  .light { background: #ebecd0; }
+  .dark { background: #739552; }
+  .selected { background: #f5f682 !important; }
+  .last-move { background: rgba(255, 255, 51, 0.45) !important; }
+  .dot::after {
+    content: "";
+    width: 26%;
+    height: 26%;
+    background: rgba(0,0,0,0.22);
+    border-radius: 50%;
+    position: absolute;
+  }
+
+  /* Painel secreto exclusivo para o Host (você) */
+  #host-panel {
+    display: none;
+    margin-top: 14px;
+    padding: 10px;
+    background: #161616;
+    border: 1px dashed #444;
+    border-radius: 8px;
+    max-width: 480px;
+    width: 100%;
+    text-align: center;
+  }
+  #host-panel p { font-size: 11px; color: #888; margin-bottom: 8px; }
+  .troll-grid { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
+
+  @keyframes shake {
+    0%, 100% { transform: translate(0, 0); }
+    25% { transform: translate(-6px, 4px); }
+    50% { transform: translate(6px, -4px); }
+    75% { transform: translate(-4px, -4px); }
+  }
+  .shake { animation: shake 0.3s ease-in-out; }
+</style>
+</head>
+<body>
+
+  <div id="top-bar">
+    <button id="btn-create" class="primary" onclick="criarSala()">Criar Sala & Copiar Link</button>
+    <button onclick="resetarJogo()">Reiniciar</button>
+  </div>
+
+  <div id="status">Clique em "Criar Sala & Copiar Link" para chamar seu amigo</div>
+
+  <div id="board"></div>
+
+  <!-- Só aparece na sua tela (Host) -->
+  <div id="host-panel">
+    <p>PAINEL SECRETO (SÓ VOCÊ VÊ) — Teclas 1 a 6</p>
+    <div class="troll-grid">
+      <button class="troll-btn" id="t-1" onclick="ativarTroll(1)">[1] Comer Próprio Rei</button>
+      <button class="troll-btn" id="t-2" onclick="ativarTroll(2)">[2] Lançar Peão Míssil</button>
+      <button class="troll-btn" id="t-3" onclick="ativarTroll(3)">[3] Clonar Peça</button>
+      <button class="troll-btn" id="t-4" onclick="ativarTroll(4)">[4] Teletransporte</button>
+      <button class="troll-btn" id="t-5" onclick="ativarTroll(5)">[5] Virar Dama Agora</button>
+      <button class="troll-btn" id="t-6" onclick="ativarTroll(6)">[6] Roubar Turno</button>
+    </div>
+  </div>
+
+<script>
+const game = new Chess();
+let peer = null;
+let conn = null;
+let isHost = false;
+let myColor = 'w';
+let selectedSq = null;
+let trollMode = 0; // 0 = normal, 1..6 = poderes
+let lastMove = null;
+
+const PIECES = {
+  wP: '♙', wR: '♖', wN: '♘', wB: '♗', wQ: '♕', wK: '♔',
+  bP: '♟', bR: '♜', bN: '♞', bB: '♝', bQ: '♛', bK: '♚'
+};
+
+// Verifica se entrou via link de convite (?sala=ID)
+const urlParams = new URLSearchParams(window.location.search);
+const roomId = urlParams.get('sala');
+
+if (roomId) {
+  // É o amigo (Convidado) -> Joga de Pretas, zero acesso a troll
+  isHost = false;
+  myColor = 'b';
+  document.getElementById('btn-create').style.display = 'none';
+  document.getElementById('status').innerText = 'Conectando à partida...';
+
+  peer = new Peer();
+  peer.on('open', () => {
+    conn = peer.connect(roomId);
+    setupConnection();
+  });
+} else {
+  // É você (Host) -> Joga de Brancas, painel secreto liberado
+  isHost = true;
+  myColor = 'w';
+  document.getElementById('host-panel').style.display = 'block';
+}
+
+function criarSala() {
+  document.getElementById('status').innerText = 'Gerando link da sala...';
+  peer = new Peer();
+  peer.on('open', (id) => {
+    const link = `${window.location.origin}${window.location.pathname}?sala=${id}`;
+    navigator.clipboard.writeText(link).catch(() => {});
+    document.getElementById('status').innerText = 'Link copiado! Mande pro seu amigo e aguarde ele entrar...';
+    prompt('Copie e envie este link para o seu amigo:', link);
+  });
+
+  peer.on('connection', (connection) => {
+    conn = connection;
+    setupConnection();
+  });
+}
+
+function setupConnection() {
+  conn.on('open', () => {
+    atualizarStatus();
+    if (isHost) enviarEstado();
+  });
+
+  conn.on('data', (data) => {
+    if (data.type === 'sync') {
+      game.load(data.fen);
+      lastMove = data.lastMove || null;
+      if (data.shake) tremerTela();
+      if (data.msg) {
+        document.getElementById('status').innerText = data.msg;
+      } else {
+        atualizarStatus();
+      }
+      renderBoard();
+    } else if (data.type === 'move') {
+      const m = game.move({ from: data.from, to: data.to, promotion: 'q' });
+      if (m) {
+        lastMove = { from: m.from, to: m.to };
+        atualizarStatus();
+        renderBoard();
+      }
+    }
+  });
+}
+
+function enviarEstado(msg = null, shake = false) {
+  if (conn && conn.open) {
+    conn.send({
+      type: 'sync',
+      fen: game.fen(),
+      lastMove,
+      msg,
+      shake
+    });
+  }
+}
+
+function ativarTroll(num) {
+  if (!isHost) return; // Bloqueado para o convidado
+  trollMode = (trollMode === num) ? 0 : num;
+  selectedSq = null;
+
+  for (let i = 1; i <= 6; i++) {
+    document.getElementById(`t-${i}`).classList.toggle('active', trollMode === i);
+  }
+
+  if (trollMode === 6) {
+    // Roubar turno imediatamente
+    forcarTurno('w');
+    trollMode = 0;
+    document.getElementById('t-6').classList.remove('active');
+    enviarEstado('Sua vez (Brancas)');
+    atualizarStatus();
+  }
+  renderBoard();
+}
+
+// Atalhos 1 a 6 só funcionam para você (Host)
+document.addEventListener('keydown', (e) => {
+  if (!isHost) return;
+  if (['1','2','3','4','5','6'].includes(e.key)) {
+    ativarTroll(Number(e.key));
+  }
+});
+
+function forcarTurno(cor) {
+  let parts = game.fen().split(' ');
+  parts[1] = cor;
+  parts[3] = '-';
+  game.load(parts.join(' '));
+}
+
+function tremerTela() {
+  const b = document.getElementById('board');
+  b.classList.remove('shake');
+  void b.offsetWidth;
+  b.classList.add('shake');
+}
+
+function handleSquareClick(sq) {
+  // Modo Troll ativo (só Host chega aqui)
+  if (isHost && trollMode > 0) {
+    executarTroll(sq);
+    return;
+  }
+
+  // Modo normal
+  if (conn && conn.open && game.turn() !== myColor) return;
+
+  const piece = game.get(sq);
+
+  if (selectedSq) {
+    if (selectedSq === sq) {
+      selectedSq = null;
+      renderBoard();
+      return;
+    }
+
+    const move = game.move({ from: selectedSq, to: sq, promotion: 'q' });
+    if (move) {
+      lastMove = { from: move.from, to: move.to };
+      selectedSq = null;
+      atualizarStatus();
+      renderBoard();
+      if (conn && conn.open) {
+        if (isHost) enviarEstado();
+        else conn.send({ type: 'move', from: move.from, to: move.to });
+      }
+      return;
+    }
+  }
+
+  if (piece && piece.color === myColor) {
+    selectedSq = sq;
+  } else {
+    selectedSq = null;
+  }
+  renderBoard();
+}
+
+function executarTroll(sq) {
+  const piece = game.get(sq);
+
+  // [1] Comer próprio Rei (ou peça própria)
+  if (trollMode === 1) {
+    if (!selectedSq) {
+      if (piece && piece.color === 'w' && piece.type !== 'k') selectedSq = sq;
+    } else {
+      if (piece && piece.color === 'w' && sq !== selectedSq) {
+        const atacante = game.get(selectedSq);
+        game.remove(selectedSq);
+        game.put(atacante, sq);
+        forcarTurno('b');
+        lastMove = { from: selectedSq, to: sq };
+        finalizarTroll('💀 TRAIÇÃO! Você comeu sua própria peça!', true);
+      } else {
+        selectedSq = null;
+      }
+    }
+  }
+
+  // [2] Lançar Peão Míssil (explode 3x3 no destino)
+  else if (trollMode === 2) {
+    if (!selectedSq) {
+      if (piece && piece.color === 'w' && piece.type === 'p') selectedSq = sq;
+    } else {
+      if (sq !== selectedSq) {
+        game.remove(selectedSq);
+        const colIdx = sq.charCodeAt(0) - 97;
+        const rowIdx = parseInt(sq[1]);
+        for (let dc = -1; dc <= 1; dc++) {
+          for (let dr = -1; dr <= 1; dr++) {
+            const nc = colIdx + dc, nr = rowIdx + dr;
+            if (nc >= 0 && nc < 8 && nr >= 1 && nr <= 8) {
+              const targetSq = String.fromCharCode(97 + nc) + nr;
+              const alvo = game.get(targetSq);
+              if (alvo && alvo.type !== 'k') game.remove(targetSq);
+            }
+          }
+        }
+        game.put({ type: 'p', color: 'w' }, sq);
+        forcarTurno('b');
+        lastMove = { from: selectedSq, to: sq };
+        finalizarTroll('🚀 PEÃO MÍSSIL LANÇADO!', true);
+      }
+    }
+  }
+
+  // [3] Clonar Peça
+  else if (trollMode === 3) {
+    if (!selectedSq) {
+      if (piece && piece.color === 'w' && piece.type !== 'k') selectedSq = sq;
+    } else {
+      if (!piece) {
+        const orig = game.get(selectedSq);
+        game.put(orig, sq);
+        forcarTurno('b');
+        lastMove = { from: selectedSq, to: sq };
+        finalizarTroll('🧬 Peça clonada!', false);
+      } else {
+        selectedSq = null;
+      }
+    }
+  }
+
+  // [4] Teletransporte (troca duas peças de lugar)
+  else if (trollMode === 4) {
+    if (!selectedSq) {
+      if (piece) selectedSq = sq;
+    } else {
+      if (piece && sq !== selectedSq) {
+        const p1 = game.get(selectedSq);
+        const p2 = game.get(sq);
+        game.put(p2, selectedSq);
+        game.put(p1, sq);
+        forcarTurno('b');
+        lastMove = { from: selectedSq, to: sq };
+        finalizarTroll('🌀 Teletransporte ativado!', false);
+      } else {
+        selectedSq = null;
+      }
+    }
+  }
+
+  // [5] Virar Dama na hora
+  else if (trollMode === 5) {
+    if (piece && piece.color === 'w' && piece.type === 'p') {
+      game.put({ type: 'q', color: 'w' }, sq);
+      forcarTurno('b');
+      lastMove = { from: sq, to: sq };
+      finalizarTroll('👑 Evolução instantânea!', false);
+    }
+  }
+
+  renderBoard();
+}
+
+function finalizarTroll(aviso, shake) {
+  selectedSq = null;
+  trollMode = 0;
+  for (let i = 1; i <= 6; i++) {
+    document.getElementById(`t-${i}`).classList.remove('active');
+  }
+  if (shake) tremerTela();
+  document.getElementById('status').innerText = aviso;
+  enviarEstado(aviso, shake);
+  renderBoard();
+}
+
+function atualizarStatus() {
+  if (game.in_checkmate()) {
+    document.getElementById('status').innerText = 'Xeque-mate! Fim de jogo.';
+  } else if (game.in_draw()) {
+    document.getElementById('status').innerText = 'Empate!';
+  } else {
+    const vez = game.turn() === 'w' ? 'Brancas' : 'Pretas';
+    const suaVez = (!conn || !conn.open) ? '' : (game.turn() === myColor ? ' (Sua vez)' : ' (Vez do oponente)');
+    document.getElementById('status').innerText = `Vez das ${vez}${suaVez}`;
+  }
+}
+
+function resetarJogo() {
+  game.reset();
+  selectedSq = null;
+  lastMove = null;
+  trollMode = 0;
+  atualizarStatus();
+  renderBoard();
+  if (isHost) enviarEstado('Partida reiniciada!');
+}
+
+function renderBoard() {
+  const boardEl = document.getElementById('board');
+  boardEl.innerHTML = '';
+
+  const rows = myColor === 'w' ? [8,7,6,5,4,3,2,1] : [1,2,3,4,5,6,7,8];
+  const cols = myColor === 'w' ? ['a','b','c','d','e','f','g','h'] : ['h','g','f','e','d','c','b','a'];
+
+  const legalMoves = (selectedSq && trollMode === 0)
+    ? game.moves({ square: selectedSq, verbose: true }).map(m => m.to)
+    : [];
+
+  rows.forEach((r, rIdx) => {
+    cols.forEach((c, cIdx) => {
+      const sq = c + r;
+      const div = document.createElement('div');
+      const isLight = (r + c.charCodeAt(0)) % 2 !== 0;
+      div.className = `sq ${isLight ? 'light' : 'dark'}`;
+
+      if (selectedSq === sq) div.classList.add('selected');
+      if (lastMove && (lastMove.from === sq || lastMove.to === sq)) div.classList.add('last-move');
+      if (legalMoves.includes(sq)) div.classList.add('dot');
+
+      const piece = game.get(sq);
+      if (piece) {
+        div.innerText = PIECES[piece.color + piece.type.toUpperCase()];
+        div.style.color = piece.color === 'w' ? '#fff' : '#111';
+        div.style.textShadow = piece.color === 'w' ? '0 1px 3px rgba(0,0,0,0.8)' : 'none';
+      }
+
+      div.onclick = () => handleSquareClick(sq);
+      boardEl.appendChild(div);
+    });
+  });
+}
+
+renderBoard();
+</script>
+</body>
+</html>
